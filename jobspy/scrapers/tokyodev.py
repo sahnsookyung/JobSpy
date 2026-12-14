@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from datetime import date
 from typing import Optional, List, Tuple
-from urllib.parse import urljoin, urlencode
+from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
 
@@ -28,7 +28,6 @@ from jobspy.scrapers.utils import (
     setup_page,
     parse_proxy_string,
     remaining_timeout_ms,
-    wait_for_cloudflare_to_clear,
 )
 
 from enum import Enum
@@ -146,82 +145,59 @@ class TokyoDev(Scraper):
 
 
     def _extract_seeds_from_list_page(self, page, results_wanted: int) -> list[JobSeed]:
-        """Extract list-page seeds from one DOM snapshot within the request budget."""
-        seeds: list[JobSeed] = []
-        try:
-            list_html = page.locator("ul.list-inside").inner_html()
-        except Exception as exc:
-            logger.warning("Unable to read TokyoDev listing markup: %s", exc)
-            return seeds
-
-        soup = BeautifulSoup(list_html, "html.parser")
-        company_cards = soup.find_all("li", recursive=False)
-
-        for card in company_cards:
-            if len(seeds) >= results_wanted:
-                break
-
-            company_anchor = card.select_one("h3 a")
-            company_name = company_anchor.get_text(" ", strip=True) if company_anchor else None
-
-            # TokyoDev currently renders titles in a styled div; older pages used h4.
-            job_items = card.find_all(
-                "div", attrs={"data-collapsable-list-target": "item"}
-            )
-
-            for item in job_items:
-                if len(seeds) >= results_wanted:
-                    break
-
-                try:
-                    title_link = item.select_one("div.text-lg.font-bold > a, h4 a")
-                    href = title_link.get("href") if title_link else None
-                    if not href:
+        """Read one snapshot, keeping each job's metadata within its own row."""
+        markup = page.locator("ul.list-inside").inner_html()
+        soup = BeautifulSoup(markup, "html.parser")
+        seeds: dict[str, JobSeed] = {}
+        for card in soup.find_all("li", recursive=False):
+            company = card.select_one("h2 a, h3 a")
+            company_name = company.get_text(" ", strip=True) if company else None
+            # The listing no longer uses a collapsible row controller. Job URLs
+            # remain distinct from the /jobs/<filter> links on the same card.
+            for link in card.find_all("a", href=True):
+                href = link["href"].split("?", 1)[0].split("#", 1)[0].rstrip("/")
+                path = href.removeprefix(self.base_url)
+                if not re.fullmatch(r"/companies/[\w%-]+/jobs/[\w%.-]+", path):
+                    # Older cards also used short URLs inside their title block.
+                    if not (
+                        re.fullmatch(r"/jobs/[\w%-]+", path)
+                        and link.find_parent(attrs={"data-collapsable-list-target": "item"})
+                        and (link.parent.name == "h4" or "font-bold" in link.parent.get("class", []))
+                    ):
                         continue
-                    job_url = urljoin(self.base_url, href)
-
-                    tag_texts: list[str] = []
-                    salary_text_hint: str | None = None
-                    is_remote_hint = False
-                    skills: list[str] = []
-
-                    for a in item.select("div.flex.gap-2 a"):
-                        t = a.get_text(" ", strip=True)
-                        tag_texts.append(t)
-                        href2 = a.get("href") or ""
-                        lt = t.lower()
-
-                        # Salary tag commonly links to /jobs/salary-data.
-                        if "/jobs/salary-data" in href2:
-                            salary_text_hint = t
-                            continue
-
-                        if "remote" in lt:
-                            is_remote_hint = True
-                            continue
-
-                        # Treat remaining tags as skills/categories (Android, iOS, Backend, etc.).
-                        if t and "japanese" not in lt and "resident" not in lt:
-                            skills.append(" ".join(t.split()))
-
-                    seeds.append(
-                        JobSeed(
-                            job_url=job_url,
-                            company_name=company_name,
-                            skills=skills,
-                            is_remote_hint=is_remote_hint,
-                            salary_text_hint=salary_text_hint,
-                            tag_texts=tag_texts,
-                        )
-                    )
-                except Exception:
+                job_url = self.base_url + path
+                if job_url in seeds or not link.get_text(strip=True):
                     continue
 
-        # Deduplicate by job_url
-        uniq: dict[str, JobSeed] = {}
-        for s in seeds:
-            uniq.setdefault(s.job_url, s)
-        return list(uniq.values())
+                tags: list[str] = []
+                skills: list[str] = []
+                salary = None
+                remote = False
+                tag_row = link.parent.find_next_sibling()
+                if tag_row and "gap-2" in tag_row.get("class", []):
+                    for tag in tag_row.select("a[href]"):
+                        text = " ".join(tag.stripped_strings).removesuffix(" jobs")
+                        if not text:
+                            continue
+                        tags.append(text)
+                        lower = text.lower()
+                        if "/jobs/salary-data" in tag["href"]:
+                            salary = text
+                        elif "remote" in lower:
+                            remote = True
+                        elif not any(word in lower for word in ("japanese", "resident", "apply from abroad")):
+                            skills.append(text)
+                seeds[job_url] = JobSeed(
+                    job_url=job_url,
+                    company_name=company_name,
+                    skills=skills,
+                    is_remote_hint=remote,
+                    salary_text_hint=salary,
+                    tag_texts=tags,
+                )
+                if len(seeds) >= results_wanted:
+                    return list(seeds.values())
+        return list(seeds.values())
 
     def _extract_header_requirements(self, detail_page) -> dict:
         """
@@ -244,9 +220,9 @@ class TokyoDev(Scraper):
         
         # Company: link to /companies/... contains Company.
         try:
-            out["company_name"] = (
-                header.locator("a[href^='/companies/'] span.font-bold").first.inner_text().strip()
-            )
+            company = header.locator("a[href^='/companies/'] span.font-bold")
+            if company.count():
+                out["company_name"] = company.first.inner_text().strip()
         except Exception:
             pass
         
@@ -332,7 +308,11 @@ class TokyoDev(Scraper):
             elif isinstance(self.proxies, str):
                 proxy_str = self.proxies
         proxy = parse_proxy_string(proxy_str) if proxy_str else None
-        deadline = time.monotonic() + max(scraper_input.request_timeout, 1)
+        if scraper_input.results_wanted <= 0:
+            return JobResponse(jobs=[])
+        # Leave time for browser cleanup and result delivery before the API hard timeout.
+        timeout = max(scraper_input.request_timeout, 1)
+        deadline = time.monotonic() + timeout - min(5, timeout / 4)
 
         with managed_playwright_context(
                 proxy=proxy,
@@ -344,7 +324,7 @@ class TokyoDev(Scraper):
             list_page = setup_page(context, block_resources=False)
             list_timeout_ms = remaining_timeout_ms(deadline)
             if list_timeout_ms <= 0:
-                return JobResponse(jobs=[])
+                raise TimeoutError("TokyoDev listing timed out starting browser")
             list_page.set_default_timeout(list_timeout_ms)
             list_page.set_default_navigation_timeout(list_timeout_ms)
 
@@ -361,20 +341,25 @@ class TokyoDev(Scraper):
             logger.info(f"Scraping TokyoDev at {url}")
 
             try:
-                list_page.goto(url, timeout=list_timeout_ms, wait_until="domcontentloaded")
-                list_timeout_ms = remaining_timeout_ms(deadline)
-                if list_timeout_ms <= 0:
-                    return JobResponse(jobs=[])
-                wait_for_cloudflare_to_clear(list_page, timeout_ms=list_timeout_ms)
-                list_timeout_ms = remaining_timeout_ms(deadline)
-                if list_timeout_ms <= 0:
-                    return JobResponse(jobs=[])
-                list_page.wait_for_selector("ul.list-inside", timeout=list_timeout_ms)
-            except Exception as e:
-                logger.error(f"Failed to load TokyoDev listing page: {e}")
-                return JobResponse(jobs=[])
+                response = list_page.goto(url, timeout=list_timeout_ms, wait_until="domcontentloaded")
+                if response is None or response.status >= 400:
+                    status = response.status if response else "no response"
+                    raise RuntimeError(f"TokyoDev listing returned HTTP {status}")
+                # An empty search still renders the list, but it has zero height.
+                list_page.wait_for_selector(
+                    "ul.list-inside", state="attached",
+                    timeout=max(1, min(5000, remaining_timeout_ms(deadline))),
+                )
+                seeds = self._extract_seeds_from_list_page(list_page, scraper_input.results_wanted)
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                raise RuntimeError("TokyoDev listing could not be loaded or parsed") from exc
 
-            seeds = self._extract_seeds_from_list_page(list_page, scraper_input.results_wanted)
+            if not seeds:
+                if list_page.get_by_text("We cannot find any matching job for your selected filters").count():
+                    return JobResponse(jobs=[])
+                raise RuntimeError("TokyoDev listing has no recognized job links or empty-results notice")
 
             for seed in seeds:
                 if len(job_list) >= scraper_input.results_wanted:
@@ -389,42 +374,33 @@ class TokyoDev(Scraper):
                 try:
                     detail_page.set_default_timeout(detail_timeout_ms)
                     detail_page.set_default_navigation_timeout(detail_timeout_ms)
-                    detail_page.goto(
+                    response = detail_page.goto(
                         seed.job_url,
                         timeout=detail_timeout_ms,
                         wait_until="domcontentloaded",
                     )
-                    detail_timeout_ms = remaining_timeout_ms(deadline)
-                    if detail_timeout_ms <= 0:
-                        break
-                    detail_page.set_default_timeout(detail_timeout_ms)
-                    wait_for_cloudflare_to_clear(detail_page, timeout_ms=detail_timeout_ms)
+                    if response is None or response.status >= 400:
+                        status = response.status if response else "no response"
+                        raise RuntimeError(f"TokyoDev detail returned HTTP {status}")
                     detail_timeout_ms = remaining_timeout_ms(deadline)
                     if detail_timeout_ms <= 0:
                         break
                     detail_page.set_default_timeout(detail_timeout_ms)
 
-                    try:
-                        title = detail_page.locator("h1").first.inner_text().strip()
-                    except Exception:
-                        title = seed.job_url.rsplit("/", 1)[-1].replace("-", " ").title()
+                    # Never ingest a challenge, error page or expired posting as a job.
+                    heading = detail_page.locator("#job-header h1")
+                    prose = detail_page.locator(".prose")
+                    if not heading.count() or not prose.count():
+                        raise ValueError("TokyoDev detail missing job heading or description")
+                    title = heading.first.inner_text().strip()
+                    description = prose.first.inner_text().strip()
+                    if not title or not description:
+                        raise ValueError("TokyoDev detail has an empty title or description")
+                    if scraper_input.description_format == DescriptionFormat.HTML:
+                        description = prose.first.inner_html()
 
                     header_info = self._extract_header_requirements(detail_page)
-
-                    # Prefer detail header company name; fallback to list card company name.
                     company_name = header_info.get("company_name") or seed.company_name
-
-                    # Description: keep using .prose if present (this is why we must visit the job page).
-                    description = None
-                    prose = detail_page.locator(".prose")
-                    if prose.count() > 0:
-                        description = (
-                            prose.first.inner_html()
-                            if scraper_input.description_format == DescriptionFormat.HTML
-                            else prose.first.inner_text()
-                        )
-                    else:
-                        description = detail_page.locator("body").inner_text()
 
                     # Merge language requirements into description (JobPost has no dedicated fields).
                     lang_bits = []
@@ -478,4 +454,6 @@ class TokyoDev(Scraper):
                     detail_page.close()
                     time.sleep(0.3)
 
+            if not job_list:
+                raise RuntimeError("TokyoDev returned listings but no valid job details")
             return JobResponse(jobs=job_list)
