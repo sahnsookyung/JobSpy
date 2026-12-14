@@ -11,16 +11,17 @@ RUN apk add --no-cache python-3.14 py3.14-pip libnss libnspr \
     libdrm-libs libxkbcommon libx11 libxcomposite libxdamage libxext \
     libxfixes libxrandr mesa-gbm alsa-lib cups-libs cairo pango dbus-libs \
     glib libxcb libxshmfence fontconfig freetype \
-    && python3.14 -m venv /opt/venv
+    && python3.14 -m venv --without-pip /opt/venv
 
 WORKDIR /app
 
 COPY requirements-api.txt .
-RUN pip install --no-cache-dir --require-hashes -r requirements-api.txt
+# Use Wolfi's packaged pip to populate the venv without relying on ensurepip.
+RUN /usr/bin/python3.14 -m pip --python /opt/venv install --no-cache-dir --require-hashes -r requirements-api.txt
 
 # Pin the complete stable browser so image scans identify its actual version.
-ADD --checksum=sha256:da83171e552650df34272a9c51f62182bae88d467d1ac19c92dd97917dfa0bca \
-    https://storage.googleapis.com/chrome-for-testing-public/154.0.8037.57/linux-arm64/chrome-linux-arm64.zip /tmp/chrome.zip
+ADD --checksum=sha256:fe56e982b4c76a71884a0ebc624ad8c0e47a8b64675bca90e588036adfac3fe9 \
+    https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux-arm64/chrome-linux-arm64.zip /tmp/chrome.zip
 RUN python -m zipfile -e /tmp/chrome.zip /opt/google \
     && mv /opt/google/chrome-linux-arm64 /opt/google/chrome \
     && chmod 755 /opt/google/chrome/chrome /opt/google/chrome/chrome_crashpad_handler /opt/google/chrome/chrome_sandbox \
