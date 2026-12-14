@@ -1,12 +1,12 @@
 # Native ARM64 production image with checksum-pinned stable Chrome.
-FROM --platform=linux/arm64 cgr.dev/chainguard/wolfi-base@sha256:08df5982c3d27e70a4ce1607e3bb9af09d746f8722cf135a7694afef879fc5a2
+FROM --platform=linux/arm64 cgr.dev/chainguard/wolfi-base@sha256:bfabb3bc945076de490603cd5bd0592c5cc1ae32b5f98450816754a08bd0ab3b
 
 ENV JOBSPY_PLAYWRIGHT_CHANNEL=chrome \
     PATH=/opt/venv/bin:$PATH
 
 # Patched glibc-based runtime libraries for headless Chrome. Avoid
 # installing a second distro Chromium or unused TLS impersonation binaries.
-RUN apk add --no-cache python-3.14 libnss libnspr \
+RUN apk add --no-cache python-3.14 so:libatomic.so.1 libnss libnspr \
     libatk-1.0 libatk-bridge-2.0 libudev font-opensans \
     libdrm-libs libxkbcommon libx11 libxcomposite libxdamage libxext \
     libxfixes libxrandr mesa-gbm alsa-lib cups-libs cairo pango dbus-libs \
