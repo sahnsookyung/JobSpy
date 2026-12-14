@@ -9,6 +9,7 @@ from typing import Optional, List, Tuple
 from urllib.parse import urlencode
 
 from bs4 import BeautifulSoup
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from jobspy.model import (
     Scraper,
@@ -351,6 +352,8 @@ class TokyoDev(Scraper):
                     timeout=max(1, min(5000, remaining_timeout_ms(deadline))),
                 )
                 seeds = self._extract_seeds_from_list_page(list_page, scraper_input.results_wanted)
+            except (TimeoutError, PlaywrightTimeoutError) as exc:
+                raise RuntimeError("TokyoDev listing timed out") from exc
             except RuntimeError:
                 raise
             except Exception as exc:
@@ -361,12 +364,14 @@ class TokyoDev(Scraper):
                     return JobResponse(jobs=[])
                 raise RuntimeError("TokyoDev listing has no recognized job links or empty-results notice")
 
+            failure = "TokyoDev returned listings but no valid job details"
             for seed in seeds:
                 if len(job_list) >= scraper_input.results_wanted:
                     break
 
                 detail_timeout_ms = remaining_timeout_ms(deadline)
                 if detail_timeout_ms <= 0:
+                    failure = "TokyoDev detail request timed out"
                     logger.info("TokyoDev scrape reached its request timeout with %s jobs", len(job_list))
                     break
 
@@ -381,9 +386,16 @@ class TokyoDev(Scraper):
                     )
                     if response is None or response.status >= 400:
                         status = response.status if response else "no response"
+                        if status in (401, 403, 429):
+                            # Stop requesting further pages on denial. JobScout uses
+                            # HTTP 429 in the failure message to classify rate limits.
+                            failure = f"TokyoDev detail returned HTTP {status}"
+                            logger.warning("%s. Stopping after %d jobs", failure, len(job_list))
+                            break
                         raise RuntimeError(f"TokyoDev detail returned HTTP {status}")
                     detail_timeout_ms = remaining_timeout_ms(deadline)
                     if detail_timeout_ms <= 0:
+                        failure = "TokyoDev detail request timed out"
                         break
                     detail_page.set_default_timeout(detail_timeout_ms)
 
@@ -448,6 +460,10 @@ class TokyoDev(Scraper):
                     )
                     job_list.append(job_post)
 
+                except (TimeoutError, PlaywrightTimeoutError):
+                    failure = "TokyoDev detail request timed out"
+                    logger.warning("%s. Stopping after %d jobs", failure, len(job_list))
+                    break
                 except Exception as e:
                     logger.error(f"Failed to process job {seed.job_url}: {e}")
                 finally:
@@ -455,5 +471,5 @@ class TokyoDev(Scraper):
                     time.sleep(0.3)
 
             if not job_list:
-                raise RuntimeError("TokyoDev returned listings but no valid job details")
+                raise RuntimeError(failure)
             return JobResponse(jobs=job_list)

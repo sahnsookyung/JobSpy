@@ -123,11 +123,20 @@ class TokyoDevListingTests(unittest.TestCase):
                 self._run(self._page(status=status))
         listing = self._page()
         listing.goto.side_effect = TimeoutError("navigation failed")
-        with self.assertRaisesRegex(RuntimeError, "listing"):
+        with self.assertRaisesRegex(RuntimeError, "listing timed out"):
             self._run(listing)
 
+    def test_access_denials_stop_further_requests_and_preserve_status(self) -> None:
+        for status in (401, 403, 429):
+            refused = self._page(status=status)
+            next_job = self._page()
+            with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                self._run(self._page(), refused, next_job)
+            refused.close.assert_called_once()
+            next_job.goto.assert_not_called()
+
     def test_error_pages_are_never_job_descriptions(self) -> None:
-        detail = self._page(status=403)
+        detail = self._page(status=404)
         missing = self._page()
         missing.locator.return_value.count.return_value = 0
         with self.assertRaisesRegex(RuntimeError, "detail"):
