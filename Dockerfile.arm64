@@ -6,7 +6,7 @@ ENV JOBSPY_PLAYWRIGHT_CHANNEL=chrome \
 
 # Patched glibc-based runtime libraries for headless Chrome. Avoid
 # installing a second distro Chromium or unused TLS impersonation binaries.
-RUN apk add --no-cache python-3.14 py3.14-pip libnss libnspr \
+RUN apk add --no-cache python-3.14 libnss libnspr \
     libatk-1.0 libatk-bridge-2.0 libudev font-opensans \
     libdrm-libs libxkbcommon libx11 libxcomposite libxdamage libxext \
     libxfixes libxrandr mesa-gbm alsa-lib cups-libs cairo pango dbus-libs \
@@ -16,8 +16,10 @@ RUN apk add --no-cache python-3.14 py3.14-pip libnss libnspr \
 WORKDIR /app
 
 COPY requirements-api.txt .
-# Use Wolfi's packaged pip to populate the venv without relying on ensurepip.
-RUN /usr/bin/python3.14 -m pip --python /opt/venv install --no-cache-dir --require-hashes -r requirements-api.txt
+# Install the hash-locked wheels without pip's dependency on SHA-224 cache keys.
+RUN apk add --no-cache uv \
+    && uv pip install --python /opt/venv/bin/python --no-cache --require-hashes -r requirements-api.txt \
+    && apk del uv
 
 # Pin the complete stable browser so image scans identify its actual version.
 ADD --checksum=sha256:fe56e982b4c76a71884a0ebc624ad8c0e47a8b64675bca90e588036adfac3fe9 \
